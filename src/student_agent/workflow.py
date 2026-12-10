@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
+import math
+import re
 from typing import Any
 
 from .fallback import insufficient_evidence_output
@@ -8,8 +11,41 @@ from .resilience import ResilientGateway
 from .trace import TraceWriter
 
 
-async def solve_case(
-    case: dict[str, Any], gateway: ResilientGateway, trace: TraceWriter
+# CP3.6: Compare evidence timestamps without treating missing values as conflicts.
+def _delivery_source(policy: dict[str, Any]) -> str | None:
+    # Accept only explicit preferences for the actual delivery timestamp.
+    # Unknown policy language is not a license to choose a source.
+    choices = set()
+    for key, value in policy.items():
+        key = str(key).lower().replace("_", " ")
+        if not isinstance(value, str):
+            continue
+        text = value.lower().replace("_", " ")
+        scoped = any(word in key + " " + text for word in (
+            "delivered", "delivery date", "delivery timestamp", "actual delivery",
+        ))
+        if not scoped:
+            continue
+        if text.strip() in ("shipment", "get shipment"):
+            choices.add("shipment")
+        elif text.strip() in ("order", "get order"):
+            choices.add("order")
+        else:
+            for first, second in (("shipment", "order"), ("order", "shipment")):
+                if re.search(
+                    rf"(?:prefer|trust|use|prioriti[sz]e)\s+(?:the\s+)?(?:get\s+)?{first}\b.*(?:over|rather than|instead of)\s+(?:the\s+)?(?:get\s+)?{second}\b",
+                    text,
+                ) or re.search(
+                    rf"\b{first}\b.*(?:takes precedence over|is authoritative over|wins over)\s+(?:the\s+)?{second}\b",
+                    text,
+                ):
+                    choices.add(first)
+    return next(iter(choices)) if len(choices) == 1 else None
+
+
+async def _solve_case_candidate(
+    case: dict[str, Any], gateway: ResilientGateway, trace: TraceWriter,
+    registry: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     """Implement the L3A coordinator and specialist-agent workflow here.
 
@@ -43,6 +79,7 @@ async def solve_case(
         agent: str, tool: str, evidence: dict[str, Any]
     ) -> None:
         ref = evidence["evidence_ref"]
+        registry[ref] = evidence
 
         if ref not in evidence_refs:
             evidence_refs.append(ref)
@@ -717,6 +754,47 @@ async def solve_case(
     )
 
 
+    # CP3.6: Compare actual delivery timestamps before classification.
+    data_conflicts: list[dict[str, Any]] = []
+    order_delivered = order.get("delivered_at") or order.get("order_delivered_customer_date")
+    shipment_delivered = shipment.get("delivered_at")
+    selected_delivered = shipment_delivered
+    if order_delivered and shipment_delivered:
+        try:
+            order_time = datetime.fromisoformat(order_delivered)
+            shipment_time = datetime.fromisoformat(shipment_delivered)
+        except (ValueError, TypeError):
+            return insufficient_evidence_output(
+                case_id, reason="INVALID_DELIVERY_SOURCE_TIMESTAMP", evidence_refs=evidence_refs
+            )
+        if order_time != shipment_time:
+            assign("policy-agent", "RESOLVE_DELIVERY_SOURCE_CONFLICT")
+            source_evidence = await gateway.call(
+                "get_policy", case_id=case_id, topic="data_sources"
+            )
+            consumed("policy-agent", "get_policy", source_evidence)
+            source_policy = source_evidence["data"]
+            selected = _delivery_source(source_policy)
+            conflict = {
+                "field": "delivered_at",
+                "sources": ["order", "shipment"],
+                "selected_source": selected,
+                "resolution_code": (
+                    "PREFER_" + selected.upper() if selected else "UNRESOLVED_SOURCE_POLICY"
+                ),
+            }
+            data_conflicts.append(conflict)
+            handoff("policy-agent", conflict["resolution_code"])
+            print(case_id, "DATA_SOURCE_POLICY:", source_policy,
+                  "SELECTED:", selected)
+            if selected is None:
+                fallback = insufficient_evidence_output(
+                    case_id, reason="UNRESOLVED_SOURCE_POLICY", evidence_refs=evidence_refs
+                )
+                fallback["data_conflicts"] = data_conflicts
+                return fallback
+            selected_delivered = order_delivered if selected == "order" else shipment_delivered
+
     # CP3.5: Shipment Classification and Decision
 
     message = case.get("customer_message", "").lower()
@@ -768,7 +846,7 @@ async def solve_case(
 
         try:
             delivered_at = datetime.fromisoformat(
-                shipment["delivered_at"]
+                selected_delivered
             )
 
             estimated_at = datetime.fromisoformat(
@@ -927,7 +1005,7 @@ async def solve_case(
                 },
 
                 "evidence_refs": evidence_refs,
-                "data_conflicts": [],
+                "data_conflicts": data_conflicts,
 
                 "financial_resolution": {
                     "currency": "BRL",
@@ -942,8 +1020,142 @@ async def solve_case(
 
 
 
-    return insufficient_evidence_output(
+    fallback = insufficient_evidence_output(
         case_id,
         reason="WORKFLOW_INCOMPLETE",
         evidence_refs=evidence_refs,
     )
+    fallback["data_conflicts"] = data_conflicts
+    return fallback
+
+# CP3.7: Central verifier — checks every normally returned candidate.
+def _verify_candidate(
+    output: dict[str, Any],
+    case: dict[str, Any],
+    registry: dict[str, dict[str, Any]],
+) -> list[str]:
+    errors: list[str] = []
+    if output.get("case_id") != case["case_id"]:
+        errors.append("CASE_ID_MISMATCH")
+
+    assessment = output["assessment"]
+    financial = output["financial_resolution"]
+    status = assessment["case_status"]
+    issue = assessment["primary_issue"]
+
+    try:
+        confidence = float(assessment["confidence"])
+        if not math.isfinite(confidence) or not 0 <= confidence <= 1:
+            errors.append("INVALID_CONFIDENCE")
+        if issue == "insufficient_evidence" and confidence > 0.3:
+            errors.append("INSUFFICIENT_EVIDENCE_CONFIDENCE")
+    except (ValueError, TypeError):
+        errors.append("INVALID_CONFIDENCE")
+
+    try:
+        total = Decimal(str(financial["recommended_refund_brl"]))
+        amounts = [
+            Decimal(str(line["amount_brl"]))
+            for line in financial["refund_lines"]
+        ]
+        if not all(x.is_finite() and x >= 0 for x in [total, *amounts]):
+            errors.append("INVALID_REFUND_AMOUNT")
+        elif total.quantize(Decimal("0.01")) != sum(
+            amounts, Decimal("0")
+        ).quantize(Decimal("0.01")):
+            errors.append("REFUND_TOTAL_MISMATCH")
+        if (status == "no_action" or issue == "insufficient_evidence") and (
+            total != 0 or any(x != 0 for x in amounts)
+        ):
+            errors.append("REFUND_NOT_ALLOWED")
+    except (InvalidOperation, ValueError, TypeError):
+        errors.append("INVALID_REFUND_AMOUNT")
+
+    if status == "action_required" and not output["resolution_actions"]:
+        errors.append("MISSING_ACTION")
+
+    refs = output["evidence_refs"]
+    if set(refs) - registry.keys():
+        errors.append("UNKNOWN_EVIDENCE_REF")
+    if issue != "insufficient_evidence" and not refs:
+        errors.append("MISSING_EVIDENCE")
+
+    # Build entity sets exclusively from cited, case-local evidence.
+    field_map = {
+        "order_id": "order_ids",
+        "item_id": "item_ids",
+        "seller_id": "seller_ids",
+        "payment_reference": "payment_references",
+        "shipment_id": "shipment_ids",
+        "refund_id": "refund_ids",
+    }
+    allowed = {name: set() for name in field_map.values()}
+
+    def collect(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in field_map and isinstance(item, (str, int)):
+                    allowed[field_map[key]].add(str(item))
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    for ref in refs:
+        if ref in registry:
+            collect(registry[ref].get("data", {}))
+
+    referenced = set(case.get("referenced_order_ids", []))
+    for name, ids in output["affected_entities"].items():
+        if name not in allowed or set(ids) - allowed[name]:
+            errors.append("ENTITY_NOT_IN_EVIDENCE")
+        if name == "order_ids" and set(ids) - referenced:
+            errors.append("ORDER_OUTSIDE_CASE")
+
+    refund_entities = (
+        allowed["order_ids"] | allowed["payment_references"] |
+        allowed["refund_ids"]
+    )
+    for line in financial["refund_lines"]:
+        if line["entity_id"] not in refund_entities:
+            errors.append("REFUND_ENTITY_NOT_IN_EVIDENCE")
+
+    return list(dict.fromkeys(errors))
+
+
+async def solve_case(
+    case: dict[str, Any], gateway: ResilientGateway, trace: TraceWriter
+) -> dict[str, Any]:
+    """Run the existing coordinator and verify its candidate before finalizing."""
+    registry: dict[str, dict[str, Any]] = {}
+    candidate = await _solve_case_candidate(case, gateway, trace, registry)
+    cid = case["case_id"]
+
+    trace.emit(
+        case_id=cid, event_type="task_assigned", actor="coordinator",
+        target="verifier-agent", decision_code="VERIFY_CANDIDATE",
+    )
+
+    try:
+        errors = _verify_candidate(candidate, case, registry)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        errors = ["INVALID_CANDIDATE_STRUCTURE"]
+
+    if errors:
+        # Never invent evidence or silently repair a failed financial decision.
+        valid_refs = [
+            ref for ref in candidate.get("evidence_refs", [])
+            if isinstance(ref, str) and ref in registry
+        ]
+        candidate = insufficient_evidence_output(
+            cid, reason="VERIFIER_" + errors[0],
+            evidence_refs=list(dict.fromkeys(valid_refs)),
+        )
+
+    trace.emit(
+        case_id=cid, event_type="verification_completed",
+        actor="verifier-agent",
+        decision_code=errors[0] if errors else "PASS",
+        evidence_refs=candidate["evidence_refs"],
+    )
+    return candidate
