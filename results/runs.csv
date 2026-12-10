@@ -20,3 +20,4 @@ at,note,solver,workflow_sha,cases,requests,server_calls,cache_hits,retries,failu
 2026-12-10T10:38:20Z,fault=0,workflow.solve_case,0d0a195bae19,100,706,706,0,0,0,0
 2026-12-10T10:40:04Z,fault=0.05,workflow.solve_case,0d0a195bae19,100,706,742,0,36,0,0
 2026-12-10T10:42:50Z,fault=0.2,workflow.solve_case,0d0a195bae19,100,694,829,0,135,3,3
+2026-12-10T10:56:59Z,final,workflow.solve_case,0d0a195bae19,100,706,706,0,0,0,0
