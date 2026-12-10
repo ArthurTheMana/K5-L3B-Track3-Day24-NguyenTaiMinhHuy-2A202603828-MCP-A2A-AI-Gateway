@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from . import OUTPUT_SCHEMA_VERSION
+
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import math
@@ -407,7 +409,7 @@ async def _solve_case_candidate(
         if refund_issue is not None:
 
             output = {
-                "schema_version": "day26-l3a-output-v2",
+                "schema_version": OUTPUT_SCHEMA_VERSION,
                 "case_id": case_id,
 
                 "assessment": {
@@ -530,7 +532,7 @@ async def _solve_case_candidate(
         order_refund_amount = captured_total
 
         output = {
-            "schema_version": "day26-l3a-output-v2",
+            "schema_version": OUTPUT_SCHEMA_VERSION,
             "case_id": case_id,
 
             "assessment": {
@@ -653,7 +655,7 @@ async def _solve_case_candidate(
                 actions = ["EXPLAIN_SPLIT_PAYMENT"]
 
             output = {
-                "schema_version": "day26-l3a-output-v2",
+                "schema_version": OUTPUT_SCHEMA_VERSION,
                 "case_id": case_id,
 
                 "assessment": {
@@ -975,7 +977,7 @@ async def _solve_case_candidate(
         if shipment_issue is not None:
 
             output = {
-                "schema_version": "day26-l3a-output-v2",
+                "schema_version": OUTPUT_SCHEMA_VERSION,
                 "case_id": case_id,
 
                 "assessment": {
