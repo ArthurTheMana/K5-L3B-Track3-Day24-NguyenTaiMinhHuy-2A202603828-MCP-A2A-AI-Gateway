@@ -1,10 +1,10 @@
-# Báo cáo Day 24 · Track 3 · Nguyễn Tài Minh Huy · 2A202603828
+﻿# Báo cáo Day 24 · Track 3 · Nguyễn Tài Minh Huy · 2A202603828
 
 Fork: https://github.com/ArthurTheMana/K5-L3B-Track3-Day24-NguyenTaiMinhHuy-2A202603828-MCP-A2A-AI-Gateway
 
 ## 0. Dự đoán (viết và commit TRƯỚC khi chạy thí nghiệm)
 
-Commit dự đoán: Sẽ bổ sung mã commit sau khi lưu bản dự đoán đầu tiên.
+Commit dự đoán: 3f6f7a10b9d36d64e5dd7b7f4a4274e255a81c83
 
 ### Cơ sở dự đoán
 
@@ -87,3 +87,4 @@ AI đã dùng (công cụ, cho phần nào), tài liệu đã đọc, người �
 ## 6. Bonus (nếu làm)
 
 <điền: bài nào, thư mục `advanced/...`, cách chạy, ảnh chụp hoặc GIF, test>
+
